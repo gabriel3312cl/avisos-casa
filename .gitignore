@@ -1,0 +1,13 @@
+# Flujos armados: llevan el id del chat de Telegram
+salida/
+
+# Secretos
+.env
+.env.*
+*.env
+local/
+
+__pycache__/
+*.pyc
+.codegraph/
+.DS_Store

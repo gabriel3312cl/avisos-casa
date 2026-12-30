@@ -1,0 +1,7 @@
+[Unit]
+Description=Avisa por Telegram si aparece un equipo nuevo en la red
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/equipo-nuevo

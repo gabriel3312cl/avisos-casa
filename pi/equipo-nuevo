@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Avisa por Telegram cuando aparece en la red de la casa un equipo que no se
+había visto antes (por su dirección MAC). Corre en la Pi `home` cada 5 minutos.
+
+Configuración en /etc/equipo-nuevo.env (solo root): TOKEN=... y CHAT=...
+Equipos conocidos en /var/lib/equipo-nuevo/conocidos.json. Para "olvidar" un
+equipo y que vuelva a avisar, borrar su entrada de ese archivo.
+"""
+import json, os, socket, subprocess, sys, time, urllib.parse, urllib.request
+
+RED = "192.168.1."
+INTERFAZ = "eth0"
+ESTADO = "/var/lib/equipo-nuevo/conocidos.json"
+CONFIG = "/etc/equipo-nuevo.env"
+HISTORIA = "/var/log/unbound/equipos.log"
+
+
+def despertar():
+    """Manda un paquete UDP a cada IP para que el sistema pregunte su MAC."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    for n in range(1, 255):
+        try:
+            s.sendto(b"", (RED + str(n), 9))
+        except OSError:
+            pass
+        time.sleep(0.004)
+    s.close()
+    time.sleep(3)
+
+
+def vecinos():
+    sal = subprocess.run(["ip", "-4", "neigh", "show", "dev", INTERFAZ],
+                         capture_output=True, text=True, timeout=10).stdout
+    vistos = {}
+    for linea in sal.splitlines():
+        p = linea.split()
+        if "lladdr" in p and p[-1] != "FAILED":
+            vistos[p[p.index("lladdr") + 1].lower()] = p[0]
+    return vistos
+
+
+def nombre(ip):
+    try:
+        r = subprocess.run(["avahi-resolve", "-a", ip], capture_output=True, text=True, timeout=3)
+        return r.stdout.split()[1] if r.stdout.split()[1:] else ""
+    except Exception:
+        return ""
+
+
+def avisar(cfg, texto):
+    datos = urllib.parse.urlencode({"chat_id": cfg["CHAT"], "text": texto, "parse_mode": "HTML"}).encode()
+    with urllib.request.urlopen("https://api.telegram.org/bot%s/sendMessage" % cfg["TOKEN"], datos, timeout=20) as r:
+        return json.load(r).get("ok")
+
+
+def main():
+    cfg = dict(l.strip().split("=", 1) for l in open(CONFIG) if "=" in l and not l.startswith("#"))
+    primera = not os.path.exists(ESTADO)
+    conocidos = {} if primera else json.load(open(ESTADO))
+    if primera and os.path.exists(HISTORIA):
+        # Todo lo que la Pi ya había visto antes cuenta como conocido.
+        for l in open(HISTORIA):
+            p = l.split()
+            if len(p) >= 3:
+                conocidos.setdefault(p[2].lower(), {"ip": p[1], "nombre": p[3] if len(p) > 3 and p[3] != "-" else "", "desde": p[0][:10]})
+    despertar()
+    vistos = vecinos()
+    ahora = time.strftime("%Y-%m-%d %H:%M")
+    nuevos = [(m, ip) for m, ip in sorted(vistos.items(), key=lambda x: x[1]) if m not in conocidos]
+    if primera:
+        for m, ip in nuevos:
+            conocidos[m] = {"ip": ip, "nombre": nombre(ip), "desde": ahora}
+        avisar(cfg, "🏠 <b>Vigilancia de equipos activa</b>\nConozco %d equipos de la casa. Desde ahora aviso cuando aparezca uno nuevo." % len(conocidos))
+    elif nuevos:
+        lineas = []
+        for m, ip in nuevos:
+            n = nombre(ip)
+            # Segundo dígito 2, 6, a o e = MAC privada (teléfonos y tablets la inventan por red).
+            privada = m[1] in "26ae"
+            lineas.append("• <code>%s</code>  <code>%s</code>%s%s" % (ip, m, ("  " + n) if n else "", "\n   MAC privada: probablemente un teléfono, tablet o notebook" if privada else ""))
+            conocidos[m] = {"ip": ip, "nombre": n, "desde": ahora}
+        # Se guarda solo si el aviso salió: si Telegram falla, se reintenta en la próxima pasada.
+        if not avisar(cfg, "🆕 <b>Equipo nuevo en la red de la casa</b>\n" + "\n".join(lineas)):
+            sys.exit("Telegram no aceptó el aviso")
+    os.makedirs(os.path.dirname(ESTADO), exist_ok=True)
+    tmp = ESTADO + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(conocidos, f, indent=1, sort_keys=True)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, ESTADO)
+
+
+if __name__ == "__main__":
+    main()
